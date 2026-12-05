@@ -67,11 +67,17 @@ Then modify `news_data.py` to use these credentials for authenticated requests.
 
 The app uses `deep-translator` with Google Translate (free, no API key). For production use with higher reliability, consider adding a paid translation API key (DeepL, Google Cloud Translation) to Streamlit secrets.
 
+## Optional analytics
+
+The core dashboard does not require the analytics packages. To enable FinBERT comparison, NMF topics, and the DuckDB/Parquet archive, install `requirements-analytics.txt` in the deployment environment. FinBERT is loaded from its local Hugging Face cache or `FINBERT_MODEL_PATH`; the app never downloads model weights. If an optional dependency or local model is missing, the related panel reports that status and the core feed dashboard remains available.
+
+The archive is written under `data/news_archive/` when a user explicitly archives a feed batch. Community Cloud local storage is ephemeral; use a persistent volume or external storage if history must survive app restarts or redeployments.
+
 ## CI/CD
 
 GitHub Actions (`.github/workflows/tests.yml`) runs on every push and pull request:
-- Unit tests (11 tests)
-- UI tests (2 tests with Streamlit AppTest)
+- Unit tests, including optional-feature behavior and historical analytics
+- UI tests with Streamlit AppTest
 - Ruff linting
 - Black formatting check
 - MyPy strict type checking

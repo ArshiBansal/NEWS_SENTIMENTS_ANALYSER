@@ -27,6 +27,9 @@ Browse crypto and stock headlines, compare their language, and export the storie
 | Narrow results | Filter by category, source, sentiment, and publication window |
 | Compare | Sort by newest, most positive, or most negative |
 | Summarize | Article count, average score, overall tone, and sentiment chart |
+| Compare | Finance-aware FinBERT vs VADER labels and compound scores |
+| Explore | TF-IDF + NMF headline topics, historical sentiment trends, and anomaly alerts |
+| Archive | Manually save local DuckDB history with a Parquet snapshot |
 | Export | Download the filtered results as CSV |
 | Recover | Inspect per-feed status; manually refresh cached results |
 | **New: Deduplication** | **Cross-source fuzzy matching (rapidfuzz) removes duplicate stories** |
@@ -147,6 +150,18 @@ streamlit run news.py
 
 Named entity extraction is disabled if the spaCy `en_core_web_sm` model is unavailable. The app does not download the model automatically.
 
+### Optional analytics
+
+The analytics panel can compare VADER with FinBERT, extract headline topics with scikit-learn, and archive history locally with DuckDB/Parquet. These dependencies are separate from the core app:
+
+```powershell
+python -m pip install -r requirements-analytics.txt
+```
+
+FinBERT uses only model weights already cached locally or a local directory supplied through `FINBERT_MODEL_PATH`; it never downloads weights. The archive is created under `data/news_archive/` only when **Archive latest feed batch** is selected. Streamlit Community Cloud's local filesystem is ephemeral, so it is not a durable archive there.
+
+Topic extraction compares the latest 24 hours with the prior 7 days. Alerts use the previous 24 hours as a volume baseline and flag large VADER shifts only when enough historical headlines exist; they describe unusual text patterns, not market movement.
+
 Run the unit tests:
 
 ```powershell
@@ -172,7 +187,9 @@ Connect the repository and branch in Streamlit Community Cloud, then select the 
 .
 ├── news.py                    # Streamlit interface and dashboard workflow
 ├── news_data.py               # Feed retrieval, parsing, dates, and classification
+├── news_analytics.py          # Optional FinBERT, DuckDB, and topic analytics
 ├── requirements.txt           # Runtime dependencies
+├── requirements-analytics.txt # Optional analytics dependencies
 ├── feeds.yaml                 # Feed configuration (RSS, Reddit, HackerNews)
 ├── .streamlit/config.toml      # Streamlit theme and server settings
 ├── tests/test_news_data.py     # Feed and date unit tests
@@ -190,6 +207,9 @@ Connect the repository and branch in Streamlit Community Cloud, then select the 
 | [ElementTree](https://docs.python.org/3/library/xml.etree.elementtree.html) | RSS / Atom XML parsing |
 | [Beautiful Soup](https://www.crummy.com/software/BeautifulSoup/) | Cleaning HTML summaries |
 | [VADER Sentiment](https://github.com/cjhutto/vaderSentiment) | Lexicon-based headline scoring |
+| [FinBERT](https://github.com/ProsusAI/finBERT) | Optional local finance-aware sentiment comparison |
+| [DuckDB](https://duckdb.org/) / Parquet | Optional local historical archive |
+| [scikit-learn](https://scikit-learn.org/) | Optional sentiment agreement evaluation and TF-IDF + NMF topics |
 | [python-dateutil](https://dateutil.readthedocs.io/) | Publication-date parsing |
 | [rapidfuzz](https://github.com/maxbachmann/rapidfuzz) | Fuzzy string matching for deduplication |
 | [spaCy](https://spacy.io/) | Named entity recognition (NER) |
@@ -205,6 +225,8 @@ GitHub Actions runs unit tests and syntax checks on Python 3.11, 3.12, and 3.13 
 - **Feed coverage is external.** Publishers control their feed uptime and the stories they include.
 - **Cached results are not instantaneous.** Articles may be up to 15 minutes old unless manually refreshed.
 - **No trading signals.** The app does not fetch prices, forecast returns, or recommend investments.
+- **Optional analysis needs local setup.** Missing DuckDB/scikit-learn or FinBERT weights disables only the relevant feature and is reported in the dashboard.
+- **Historical archive is local.** Use a persistent disk if archive history must survive redeployments.
 - **Deduplication is fuzzy.** Similar headlines across sources are merged; threshold is conservative to avoid false positives.
 - **Entity extraction is English-centric.** spaCy NER runs on English text; non-English articles are translated first.
 - **Translation uses free Google Translate.** Rate limits may apply under heavy load.

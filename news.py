@@ -11,6 +11,17 @@ from typing import Any
 import streamlit as st
 import yaml
 
+from news_analytics import (
+    AnalyticsUnavailable,
+    archive_articles,
+    daily_trends,
+    detect_alerts,
+    emerging_topics,
+    evaluate_sentiment_agreement,
+    extract_topics,
+    load_archive,
+    score_finbert,
+)
 from news_data import (
     deduplicate_articles,
     export_feeds_to_opml,
@@ -176,6 +187,11 @@ SENTIMENT_MOOD_NEGATIVE: float = -0.05
 @st.cache_data(ttl=900)
 def cached_fetch_feed(url: str, source: str, is_crypto: bool) -> tuple[list[ArticleDict], str]:
     return fetch_feed(url, source, is_crypto)
+
+
+@st.cache_data(show_spinner=False)
+def cached_finbert_scores(texts: tuple[str, ...]) -> list[dict[str, Any]]:
+    return score_finbert(texts)
 
 
 def build_csv(articles: list[ArticleDict]) -> bytes:
@@ -504,6 +520,186 @@ with export_column:
         disabled=not filtered_articles,
         use_container_width=True,
     )
+
+with st.expander("Compare finance-aware FinBERT with VADER"):
+    st.caption(
+        "FinBERT runs only with weights already available on this machine. "
+        "Agreement is a model comparison, not a measure of accuracy."
+    )
+    compare_with_finbert = st.checkbox(
+        "Run local FinBERT comparison on filtered headlines",
+        key="compare_with_finbert",
+    )
+    if compare_with_finbert and filtered_articles:
+        texts = tuple(
+            f"{article['title']} {article['summary']}".strip()
+            for article in filtered_articles
+        )
+        try:
+            with st.spinner("Scoring headlines with local FinBERT..."):
+                finbert_scores = cached_finbert_scores(texts)
+        except AnalyticsUnavailable as error:
+            st.warning(f"FinBERT comparison unavailable: {error}")
+        else:
+            for article, finbert_score in zip(filtered_articles, finbert_scores, strict=True):
+                article.update(finbert_score)
+
+            try:
+                evaluation = evaluate_sentiment_agreement(
+                    [article["sentiment"] for article in filtered_articles],
+                    [article["finbert_sentiment"] for article in filtered_articles],
+                )
+            except AnalyticsUnavailable as error:
+                st.warning(f"Sentiment evaluation unavailable: {error}")
+            else:
+                agreement_columns = st.columns(2)
+                agreement_columns[0].metric(
+                    "Label agreement",
+                    f"{evaluation['agreement_rate']:.0%}",
+                )
+                kappa = evaluation["cohen_kappa"]
+                agreement_columns[1].metric(
+                    "Cohen's kappa",
+                    f"{kappa:.2f}" if kappa is not None else "N/A",
+                )
+                st.dataframe(
+                    [
+                        {
+                            "Headline": article["title"],
+                            "VADER": f"{article['sentiment']} ({article['compound']:+.2f})",
+                            "FinBERT": (
+                                f"{article['finbert_sentiment']} "
+                                f"({article['finbert_compound']:+.2f})"
+                            ),
+                        }
+                        for article in filtered_articles
+                    ],
+                    hide_index=True,
+                    use_container_width=True,
+                )
+    elif compare_with_finbert:
+        st.info("There are no filtered headlines to compare.")
+
+with st.expander("Historical sentiment, topics & alerts"):
+    st.caption(
+        "Archive snapshots are stored locally in DuckDB with a Parquet export. "
+        "The archive is not a prediction or investment signal."
+    )
+    if st.button(
+        "Archive latest feed batch",
+        disabled=not deduplicated,
+        key="archive_latest_feed_batch",
+    ):
+        try:
+            archive_result = archive_articles(deduplicated)
+        except AnalyticsUnavailable as error:
+            st.warning(f"Historical archive unavailable: {error}")
+        except (OSError, ValueError) as error:
+            st.error(f"Could not archive this feed batch: {error}")
+        else:
+            st.success(
+                f"Archived {archive_result['new_articles']} new article(s); "
+                f"{archive_result['total_articles']} total."
+            )
+
+    try:
+        historical_articles = load_archive()
+    except AnalyticsUnavailable as error:
+        historical_articles = []
+        st.warning(f"Historical archive unavailable: {error}")
+    except OSError as error:
+        historical_articles = []
+        st.error(f"Could not read the historical archive: {error}")
+
+    if historical_articles:
+        trends = daily_trends(historical_articles)
+        if trends:
+            trend_columns: dict[str, list[Any]] = {
+                "date": [trend["date"] for trend in trends],
+                "VADER mean": [trend["vader_mean"] for trend in trends],
+            }
+            if any(trend["finbert_mean"] is not None for trend in trends):
+                trend_columns["FinBERT mean"] = [
+                    trend["finbert_mean"] for trend in trends
+                ]
+            st.line_chart(
+                trend_columns,
+                x="date",
+                y=list(trend_columns)[1:],
+                y_label="Mean compound sentiment",
+            )
+            st.bar_chart(
+                {
+                    "date": [trend["date"] for trend in trends],
+                    "article_count": [trend["articles"] for trend in trends],
+                },
+                x="date",
+                y="article_count",
+                y_label="Archived headlines",
+            )
+        else:
+            st.info("The archive has no usable publication dates for historical charts.")
+    else:
+        st.info("Archive a feed batch to start building historical sentiment trends.")
+
+    combined_records: dict[str, ArticleDict] = {}
+    for record in [*historical_articles, *deduplicated]:
+        record_key = record.get("link") or "|".join(
+            (
+                str(record.get("title", "")),
+                str(record.get("source", "")),
+                str(record.get("published_at") or record.get("pubDate") or ""),
+            )
+        )
+        combined_records[str(record_key)] = record
+    insight_records = list(combined_records.values())
+
+    extract_current_topics = st.checkbox(
+        "Extract topics from this batch using TF-IDF + NMF",
+        key="extract_current_topics",
+    )
+    if extract_current_topics:
+        st.markdown("**Topics in the latest feed batch**")
+        topic_articles = sorted(
+            deduplicated,
+            key=lambda article: (
+                parse_published_date(article["pubDate"])
+                or datetime.min.replace(tzinfo=timezone.utc)
+            ),
+            reverse=True,
+        )[:200]
+        try:
+            topics = extract_topics(topic_articles)
+        except AnalyticsUnavailable as error:
+            st.info(f"Topic extraction unavailable: {error}")
+        else:
+            st.dataframe(topics, hide_index=True, use_container_width=True)
+
+    compare_emerging_topics = st.checkbox(
+        "Compare emerging topics (last 24 hours vs. prior 7 days)",
+        key="compare_emerging_topics",
+    )
+    if compare_emerging_topics:
+        try:
+            recent_topics = emerging_topics(insight_records)
+        except AnalyticsUnavailable as error:
+            st.info(str(error))
+        else:
+            if recent_topics:
+                st.dataframe(recent_topics, hide_index=True, use_container_width=True)
+            else:
+                st.info("No topics currently show an increased share of recent headlines.")
+
+    st.markdown("**Unusual volume or sentiment**")
+    alerts = detect_alerts(insight_records)
+    if alerts:
+        for alert in alerts:
+            st.warning(alert["message"])
+    else:
+        st.info(
+            "No threshold alerts. Alerts require archived headlines in both 24-hour "
+            "comparison windows."
+        )
 
 st.subheader(news_type)
 if not filtered_articles:
