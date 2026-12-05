@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import math
+import ipaddress
+import socket
 import time
 import warnings
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 from xml.etree import ElementTree
 
 import requests
@@ -30,6 +31,7 @@ HEADERS: dict[str, str] = {
 MAX_FEED_BYTES: int = 5 * 1024 * 1024
 MAX_RETRIES: int = 3
 BASE_RETRY_DELAY: float = 1.0
+MAX_FEED_REDIRECTS: int = 5
 
 # Time thresholds (seconds)
 SECONDS_PER_MINUTE: int = 60
@@ -380,14 +382,96 @@ def _valid_article_url(value: str) -> str:
     return value.strip()
 
 
+def validate_public_feed_url(url: str) -> str:
+    """Validate an HTTP(S) feed URL and reject hosts that are not publicly routable."""
+    candidate = url.strip()
+    try:
+        parts = urlsplit(candidate)
+        port = parts.port
+    except ValueError as error:
+        raise ValueError("Invalid feed URL.") from error
+
+    if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
+        raise ValueError("Feed URLs must use HTTP or HTTPS.")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("Feed URLs must not contain credentials.")
+
+    hostname = parts.hostname
+    if not hostname:
+        raise ValueError("Feed URL must include a hostname.")
+    hostname = hostname.rstrip(".")
+    normalized_hostname = hostname.lower()
+    if (
+        not hostname
+        or "." not in hostname
+        or normalized_hostname.endswith((".localhost", ".local", ".internal", ".test", ".invalid"))
+    ):
+        raise ValueError("Feed URL host must be publicly routable.")
+
+    try:
+        addresses = [ipaddress.ip_address(hostname)]
+    except ValueError:
+        try:
+            resolved = socket.getaddrinfo(
+                hostname,
+                port or (443 if parts.scheme.lower() == "https" else 80),
+                type=socket.SOCK_STREAM,
+            )
+        except OSError as error:
+            raise ValueError("Feed URL hostname could not be resolved.") from error
+        addresses = [
+            ipaddress.ip_address(result[4][0])
+            for result in resolved
+        ]
+        if not addresses:
+            raise ValueError("Feed URL hostname did not resolve to an address.") from None
+
+    if any(not address.is_global for address in addresses):
+        raise ValueError("Feed URL host must resolve only to public IP addresses.")
+    return candidate
+
+
+def _get_public_feed_response(url: str, **kwargs: Any) -> requests.Response:
+    """Fetch a public feed URL without automatically following unchecked redirects."""
+    current_url = validate_public_feed_url(url)
+    for redirect_count in range(MAX_FEED_REDIRECTS + 1):
+        response = requests.get(current_url, allow_redirects=False, **kwargs)
+        status_code = response.status_code
+        if status_code not in {301, 302, 303, 307, 308}:
+            return response
+
+        location = response.headers.get("Location")
+        if not location:
+            return response
+        response.close()
+        if redirect_count == MAX_FEED_REDIRECTS:
+            raise requests.TooManyRedirects("Feed URL exceeded the redirect limit.")
+        current_url = validate_public_feed_url(urljoin(current_url, location))
+
+    raise requests.TooManyRedirects("Feed URL exceeded the redirect limit.")
+
+
 def fetch_feed(url: str, source: str, is_crypto: bool) -> tuple[list[ArticleDict], str]:
     """Fetch and normalize one RSS feed. Returns (articles, error_message)."""
+    try:
+        validate_public_feed_url(url)
+    except ValueError as error:
+        return [], f"{source} feed URL rejected: {error}"
+
     response = None
     last_error: Exception | None = None
 
     for attempt in range(MAX_RETRIES):
         try:
-            response = requests.get(url, timeout=15, headers=HEADERS, stream=True)
+            try:
+                response = _get_public_feed_response(
+                    url,
+                    timeout=15,
+                    headers=HEADERS,
+                    stream=True,
+                )
+            except ValueError as error:
+                return [], f"{source} feed URL rejected: {error}"
             response.raise_for_status()
             content = bytearray()
             for chunk in response.iter_content(chunk_size=64 * 1024):
@@ -470,34 +554,36 @@ def fetch_feed(url: str, source: str, is_crypto: bool) -> tuple[list[ArticleDict
 
 def export_feeds_to_opml(feeds: dict[str, list[FeedTuple]]) -> str:
     """Export feeds configuration to OPML format."""
-    lines = [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        '<opml version="2.0">',
-        '  <head>',
-        '    <title>News Pulse Feeds</title>',
-        f'    <dateCreated>{datetime.now(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")}</dateCreated>',
-        '  </head>',
-        '  <body>',
-    ]
+    root = ElementTree.Element("opml", {"version": "2.0"})
+    head = ElementTree.SubElement(root, "head")
+    ElementTree.SubElement(head, "title").text = "News Pulse Feeds"
+    ElementTree.SubElement(head, "dateCreated").text = datetime.now(timezone.utc).strftime(
+        "%a, %d %b %Y %H:%M:%S GMT"
+    )
+    body = ElementTree.SubElement(root, "body")
 
     for category, feed_list in feeds.items():
-        lines.append(f'    <outline text="{category}" title="{category}">')
+        category_outline = ElementTree.SubElement(
+            body,
+            "outline",
+            {"text": category, "title": category},
+        )
         for feed in feed_list:
             url = feed[0]
             source = feed[1]
-            feed_type = feed[3] if len(feed) > 3 else "rss"
-            if feed_type == "reddit" or feed_type == "hackernews":
-                outline_type = "rss"
-            else:
-                outline_type = "rss"
-            lines.append(
-                f'      <outline type="{outline_type}" text="{source}" title="{source}" '
-                f'xmlUrl="{url}" htmlUrl="{url}" category="{category}" />'
+            ElementTree.SubElement(
+                category_outline,
+                "outline",
+                {
+                    "type": "rss",
+                    "text": source,
+                    "title": source,
+                    "xmlUrl": url,
+                    "htmlUrl": url,
+                    "category": category,
+                },
             )
-        lines.append('    </outline>')
-
-    lines.extend(['  </body>', '</opml>'])
-    return "\n".join(lines)
+    return ElementTree.tostring(root, encoding="unicode", xml_declaration=True)
 
 
 def import_feeds_from_opml(opml_content: str) -> dict[str, list[FeedTuple]]:
@@ -513,29 +599,28 @@ def import_feeds_from_opml(opml_content: str) -> dict[str, list[FeedTuple]]:
     if body is None:
         return feeds
 
-    for outline in body.findall(".//outline"):
-        # Check if this is a category (has children) or a feed
-        children = list(outline)
-        if children:
-            # This is a category
-            category = outline.get("text") or outline.get("title") or "Uncategorized"
-            feeds[category] = []
-            for child in children:
-                url = child.get("xmlUrl") or child.get("htmlUrl")
-                source = child.get("text") or child.get("title") or "Unknown"
-                is_crypto = category.lower() == "crypto"
-                if url:
-                    feeds[category].append((url, source, is_crypto, "rss"))
-        else:
-            # This is a top-level feed without category
-            url = outline.get("xmlUrl") or outline.get("htmlUrl")
+    def process_outline(outline: ElementTree.Element, category: str | None = None) -> None:
+        url = outline.get("xmlUrl") or outline.get("htmlUrl")
+        if url:
+            feed_category = category or "Imported"
             source = outline.get("text") or outline.get("title") or "Unknown"
-            category = "Imported"
-            is_crypto = False
-            if url:
-                if category not in feeds:
-                    feeds[category] = []
-                feeds[category].append((url, source, is_crypto, "rss"))
+            is_crypto = feed_category.lower() == "crypto"
+            feeds.setdefault(feed_category, []).append((url, source, is_crypto, "rss"))
+            for child in outline.findall("outline"):
+                process_outline(child, feed_category)
+            return
+
+        children = outline.findall("outline")
+        if children:
+            outline_category = (
+                outline.get("text") or outline.get("title") or category or "Uncategorized"
+            )
+            feeds.setdefault(outline_category, [])
+            for child in children:
+                process_outline(child, outline_category)
+
+    for outline in body.findall("outline"):
+        process_outline(outline)
 
     return feeds
 
@@ -567,9 +652,7 @@ def fetch_reddit_posts(subreddit: str, limit: int = 50) -> tuple[list[ArticleDic
             created_utc = post_data.get("created_utc", 0)
             pub_date = datetime.fromtimestamp(created_utc, tz=timezone.utc).isoformat()
 
-            # Simple sentiment based on upvote ratio
-            upvote_ratio = post_data.get("upvote_ratio", 0.5)
-            compound = (upvote_ratio - 0.5) * 2  # Scale to -1 to 1
+            compound = analyzer.polarity_scores(title)["compound"]
             sentiment = (
                 "Positive" if compound >= SENTIMENT_POSITIVE_THRESHOLD
                 else "Negative" if compound <= SENTIMENT_NEGATIVE_THRESHOLD
@@ -607,6 +690,10 @@ HN_BASE_URL: str = "https://hacker-news.firebaseio.com/v0"
 
 def fetch_hackernews_stories(story_type: str = "top", limit: int = 50) -> tuple[list[ArticleDict], str]:
     """Fetch stories from HackerNews API."""
+    if story_type not in {"top", "new", "best"}:
+        return [], f"HackerNews: unsupported story type '{story_type}'."
+
+    source = f"HackerNews {story_type.title()}"
     try:
         # Get story IDs
         ids_url = f"{HN_BASE_URL}/{story_type}stories.json"
@@ -632,8 +719,7 @@ def fetch_hackernews_stories(story_type: str = "top", limit: int = 50) -> tuple[
             time_ts = story.get("time", 0)
             pub_date = datetime.fromtimestamp(time_ts, tz=timezone.utc).isoformat()
 
-            # Sentiment based on score (logarithmic scale)
-            compound = math.tanh(score / 100)  # Scales to -1 to 1
+            compound = analyzer.polarity_scores(title)["compound"]
             sentiment = (
                 "Positive" if compound >= SENTIMENT_POSITIVE_THRESHOLD
                 else "Negative" if compound <= SENTIMENT_NEGATIVE_THRESHOLD
@@ -645,11 +731,11 @@ def fetch_hackernews_stories(story_type: str = "top", limit: int = 50) -> tuple[
 
             articles.append({
                 "title": title,
-                "summary": f"By {by} · {score} points on HackerNews",
+                "summary": f"By {by} · Engagement: {score} points",
                 "link": url,
                 "sentiment": sentiment,
                 "compound": compound,
-                "source": "HackerNews",
+                "source": source,
                 "pubDate": pub_date,
                 "category": "Technology & IT",
                 "entities": entities,
@@ -660,6 +746,6 @@ def fetch_hackernews_stories(story_type: str = "top", limit: int = 50) -> tuple[
 
         return articles, ""
     except requests.RequestException as e:
-        return [], f"HackerNews: {e}"
+        return [], f"{source}: {e}"
     except Exception as e:
-        return [], f"HackerNews error: {e}"
+        return [], f"{source} error: {e}"

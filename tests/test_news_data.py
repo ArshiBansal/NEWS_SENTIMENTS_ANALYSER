@@ -1,3 +1,4 @@
+import socket
 import unittest
 from datetime import datetime, timezone
 from unittest.mock import Mock, patch
@@ -7,15 +8,32 @@ import requests
 import news_data
 from news_data import (
     classify_article,
+    export_feeds_to_opml,
     extract_entities,
     fetch_feed,
+    fetch_hackernews_stories,
+    fetch_reddit_posts,
     get_relative_time,
+    import_feeds_from_opml,
     parse_published_date,
     select_feeds,
+    validate_public_feed_url,
 )
 
 
 class NewsDataTests(unittest.TestCase):
+    def setUp(self):
+        public_address = (
+            socket.AF_INET,
+            socket.SOCK_STREAM,
+            socket.IPPROTO_TCP,
+            "",
+            ("93.184.216.34", 0),
+        )
+        resolver = patch("news_data.socket.getaddrinfo", return_value=[public_address])
+        resolver.start()
+        self.addCleanup(resolver.stop)
+
     def test_parse_published_date_normalizes_naive_date_to_utc(self):
         parsed = parse_published_date("2026-11-05 10:00:00")
         self.assertEqual(parsed, datetime(2026, 11, 5, 10, tzinfo=timezone.utc))
@@ -81,6 +99,168 @@ class NewsDataTests(unittest.TestCase):
         self.assertEqual(
             select_feeds("Stock news", configured_feeds, custom_feeds),
             [configured_feeds["Stocks"][0], custom_feeds[1]],
+        )
+
+    def test_validate_public_feed_url_accepts_public_http_and_https_hosts(self):
+        self.assertEqual(
+            validate_public_feed_url(" https://example.com/feed.xml "),
+            "https://example.com/feed.xml",
+        )
+        self.assertEqual(
+            validate_public_feed_url("http://93.184.216.34/rss"),
+            "http://93.184.216.34/rss",
+        )
+
+    def test_validate_public_feed_url_rejects_non_public_addresses_and_schemes(self):
+        for url in (
+            "file:///etc/passwd",
+            "http://localhost/feed",
+            "http://127.0.0.1/feed",
+            "http://10.0.0.1/feed",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::1]/feed",
+            "http://[fc00::1]/feed",
+        ):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                validate_public_feed_url(url)
+
+    def test_validate_public_feed_url_rejects_hostname_resolving_to_private_ip(self):
+        private_address = (
+            socket.AF_INET,
+            socket.SOCK_STREAM,
+            socket.IPPROTO_TCP,
+            "",
+            ("192.168.1.10", 0),
+        )
+        with (
+            patch("news_data.socket.getaddrinfo", return_value=[private_address]),
+            self.assertRaisesRegex(ValueError, "public IP addresses"),
+        ):
+            validate_public_feed_url("https://private.example/feed")
+
+    def test_fetch_feed_rejects_private_url_before_request(self):
+        with patch("news_data.requests.get") as mock_get:
+            articles, error = fetch_feed("http://127.0.0.1/rss", "Local", False)
+
+        self.assertEqual(articles, [])
+        self.assertIn("feed URL rejected", error)
+        mock_get.assert_not_called()
+
+    def test_fetch_feed_rejects_redirect_to_private_address(self):
+        redirect_response = Mock()
+        redirect_response.status_code = 302
+        redirect_response.headers = {"Location": "http://10.0.0.1/private"}
+        with patch("news_data.requests.get", return_value=redirect_response) as mock_get:
+            articles, error = fetch_feed("https://example.com/feed", "Example", False)
+
+        self.assertEqual(articles, [])
+        self.assertIn("feed URL rejected", error)
+        mock_get.assert_called_once()
+        redirect_response.close.assert_called_once()
+
+    def test_opml_import_does_not_duplicate_categorized_feeds_as_imported(self):
+        opml = """<opml version="2.0"><body>
+          <outline text="Crypto">
+            <outline text="CoinDesk" xmlUrl="https://example.com/crypto.xml"/>
+          </outline>
+          <outline text="Standalone" xmlUrl="https://example.com/standalone.xml"/>
+        </body></opml>"""
+
+        feeds = import_feeds_from_opml(opml)
+
+        self.assertEqual(
+            feeds,
+            {
+                "Crypto": [("https://example.com/crypto.xml", "CoinDesk", True, "rss")],
+                "Imported": [("https://example.com/standalone.xml", "Standalone", False, "rss")],
+            },
+        )
+
+    def test_opml_export_escapes_values_and_round_trips(self):
+        feeds = {
+            'Markets & "Trading"': [
+                (
+                    "https://example.com/feed?a=1&b=2",
+                    'R&D "News"',
+                    False,
+                    "rss",
+                )
+            ]
+        }
+
+        exported = export_feeds_to_opml(feeds)
+        imported = import_feeds_from_opml(exported)
+
+        self.assertIn("&amp;", exported)
+        self.assertEqual(
+            imported,
+            {
+                'Markets & "Trading"': [
+                    ("https://example.com/feed?a=1&b=2", 'R&D "News"', False, "rss")
+                ]
+            },
+        )
+
+    def test_reddit_sentiment_uses_headline_not_upvote_ratio(self):
+        response = Mock()
+        response.json.return_value = {
+            "data": {
+                "children": [
+                    {
+                        "data": {
+                            "title": "Company reports devastating losses",
+                            "selftext": "A neutral description.",
+                            "permalink": "/r/stocks/example",
+                            "created_utc": 0,
+                            "upvote_ratio": 0.99,
+                        }
+                    }
+                ]
+            }
+        }
+        with patch("news_data.requests.get", return_value=response):
+            articles, error = fetch_reddit_posts("stocks")
+
+        self.assertEqual(error, "")
+        self.assertEqual(len(articles), 1)
+        expected = news_data.analyzer.polarity_scores("Company reports devastating losses")[
+            "compound"
+        ]
+        self.assertEqual(articles[0]["compound"], expected)
+        self.assertEqual(articles[0]["sentiment"], "Negative")
+
+    def test_hackernews_uses_headline_sentiment_and_distinct_sources(self):
+        sources = []
+        for story_type in ("top", "new", "best"):
+            ids_response = Mock()
+            ids_response.json.return_value = [123]
+            story_response = Mock()
+            story_response.status_code = 200
+            story_response.json.return_value = {
+                "title": "Company reports devastating losses",
+                "url": "https://example.com/story",
+                "score": 500,
+                "by": "reader",
+                "time": 0,
+            }
+            with patch(
+                "news_data.requests.get",
+                side_effect=[ids_response, story_response],
+            ):
+                articles, error = fetch_hackernews_stories(story_type)
+
+            self.assertEqual(error, "")
+            self.assertEqual(len(articles), 1)
+            article = articles[0]
+            expected = news_data.analyzer.polarity_scores(article["title"])["compound"]
+            self.assertEqual(article["compound"], expected)
+            self.assertEqual(article["sentiment"], "Negative")
+            self.assertIn("Engagement: 500 points", article["summary"])
+            sources.append(article["source"])
+
+        self.assertEqual(
+            sources,
+            ["HackerNews Top", "HackerNews New", "HackerNews Best"],
         )
 
     def test_extract_entities_falls_back_without_installing_missing_model(self):

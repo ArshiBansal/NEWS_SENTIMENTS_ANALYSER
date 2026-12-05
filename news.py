@@ -423,7 +423,10 @@ with st.expander("Feed status"):
             col1.success(f"{source}: {source_count} article(s) loaded")
 
 categories: list[str] = sorted({article["category"] for article in deduplicated})
-sources: list[str] = sorted({article["source"] for article in deduplicated})
+sources: list[str] = sorted(
+    {article["source"] for article in deduplicated}
+    | {source for _url, source, _is_crypto, _feed_type in selected_feeds}
+)
 with st.sidebar:
     selected_categories = st.multiselect("Categories", categories, default=categories)
     selected_sentiments = st.multiselect(
