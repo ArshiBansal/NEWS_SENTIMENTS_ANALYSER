@@ -1,4 +1,16 @@
-from streamlit.testing.v1 import AppTest
+from unittest.mock import patch
+
+import streamlit.testing.v1 as streamlit_testing
+
+
+def run_app():
+    with (
+        patch("news_data.fetch_feed", return_value=([], "")),
+        patch("news_data.fetch_reddit_posts", return_value=([], "")),
+        patch("news_data.fetch_hackernews_stories", return_value=([], "")),
+    ):
+        return streamlit_testing.AppTest.from_file("news.py").run(timeout=30)
+
 
 # Expected UI element counts
 EXPECTED_SELECTBOXES_MIN: int = 3
@@ -11,7 +23,7 @@ EXPECTED_SLIDERS_MIN: int = 1
 
 def test_news_app_loads_without_errors():
     """Test that the Streamlit app loads and renders without errors."""
-    at = AppTest.from_file("news.py").run(timeout=30)
+    at = run_app()
 
     assert not at.exception
     # Check main title is rendered
@@ -32,7 +44,7 @@ def test_news_app_loads_without_errors():
 
 def test_news_app_has_expected_ui_elements():
     """Test that key UI elements are present."""
-    at = AppTest.from_file("news.py").run(timeout=15)
+    at = run_app()
 
     assert not at.exception
 

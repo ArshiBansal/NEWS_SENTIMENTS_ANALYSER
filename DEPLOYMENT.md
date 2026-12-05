@@ -31,13 +31,11 @@ Community Cloud installs the packages listed in the root `requirements.txt`. Dep
 
 ## spaCy model
 
-The app uses the `en_core_web_sm` spaCy model for named entity recognition. This model is downloaded at runtime on first use (lazy loading). On Community Cloud, the first request may take longer while the model downloads. To pre-install the model, add a `packages.txt` with:
+The app uses the `en_core_web_sm` spaCy model for named entity recognition when it is available. If the model is missing, the app continues without entity extraction and does not download it automatically. Install the model manually only if named entity recognition is needed:
 
 ```
-python3-spacy
+python -m spacy download en_core_web_sm
 ```
-
-And modify `requirements.txt` to include `spacy` (already present). Alternatively, the model will auto-download on first use.
 
 ## Feed configuration
 
@@ -87,7 +85,7 @@ All checks must pass before merging to the deployment branch.
 |-------|------------|
 | App fails to start | Check Cloud logs for import errors; verify `requirements.txt` matches `pyproject.toml` |
 | Feed shows error | Check **Feed status** panel; source may be temporarily unavailable |
-| spaCy model missing | First load triggers download; wait or pre-install via `packages.txt` |
+| spaCy model missing | The app continues without entity extraction; install `en_core_web_sm` manually if needed |
 | Reddit rate limited | Add authenticated credentials to secrets |
 | Translation fails | Google Translate free tier has limits; consider paid API |
 

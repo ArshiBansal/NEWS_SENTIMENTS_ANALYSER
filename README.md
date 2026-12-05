@@ -142,9 +142,10 @@ Feed results are cached for **15 minutes**. **Refresh feeds now** clears that ca
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
-python -m spacy download en_core_web_sm
 streamlit run news.py
 ```
+
+Named entity extraction is disabled if the spaCy `en_core_web_sm` model is unavailable. The app does not download the model automatically.
 
 Run the unit tests:
 

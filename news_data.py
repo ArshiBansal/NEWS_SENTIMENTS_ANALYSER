@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import time
+import warnings
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit
@@ -66,83 +67,29 @@ ArticleDict = dict[str, Any]
 
 
 def _get_nlp() -> Any:
-    """Lazily load spaCy model, downloading to writable location if needed."""
+    """Load the spaCy model when available, otherwise disable entity extraction."""
     global _nlp
     if _nlp is None:
-        # Try loading normally first
         try:
             _nlp = spacy.load("en_core_web_sm", disable=["parser", "tagger", "lemmatizer"])
-            return _nlp
         except OSError:
-            pass
-
-        # Download model to a writable directory using SPACY_HOME
-        import subprocess
-        import sys
-        import os
-        from pathlib import Path
-
-        model_dir = Path(os.environ.get("SPACY_MODEL_DIR", "/tmp/spacy_models"))
-        model_dir.mkdir(parents=True, exist_ok=True)
-
-        # Set SPACY_HOME so spacy downloads to our directory
-        env = os.environ.copy()
-        env["SPACY_HOME"] = str(model_dir)
-
-        # Find existing model in our directory (spacy creates versioned subdirs)
-        def find_model_path(base: Path) -> Path | None:
-            for p in base.rglob("en_core_web_sm"):
-                if p.is_dir() and (p / "config.cfg").exists():
-                    return p
-            return None
-
-        model_path = find_model_path(model_dir)
-        if model_path:
-            _nlp = spacy.load(str(model_path), disable=["parser", "tagger", "lemmatizer"])
-            return _nlp
-
-        # Download using spacy CLI with SPACY_HOME set
-        try:
-            subprocess.check_call([
-                sys.executable, "-m", "spacy", "download", "en_core_web_sm"
-            ], env=env, timeout=120)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-            # spaCy download failed - create a dummy NLP that returns no entities
-            import warnings
-            warnings.warn(f"spaCy model download failed: {e}. Entity extraction disabled.")
             _nlp = _DummyNLP()
-            return _nlp
-
-        # Find the downloaded model (spacy creates versioned subdirectory)
-        model_path = find_model_path(model_dir)
-        if not model_path:
-            raise RuntimeError(f"spaCy model not found in {model_dir} after download")
-
-        _nlp = spacy.load(str(model_path), disable=["parser", "tagger", "lemmatizer"])
+            warnings.warn(
+                "spaCy model 'en_core_web_sm' is unavailable; entity extraction is disabled.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
     return _nlp
 
 
 class _DummyNLP:
     """Fallback NLP that returns no entities when spaCy is unavailable."""
-    def __call__(self, text: str) -> Any:
+
+    def __call__(self, _text: str) -> Any:
         class _DummyDoc:
             ents = []
+
         return _DummyDoc()
-    
-    def pipe(self, texts, **kwargs):
-        for _ in texts:
-            yield self("")
-
-
-def extract_entities(text: str) -> list[dict[str, str]]:
-    """Extract named entities from text using spaCy NER."""
-    nlp = _get_nlp()
-    doc = nlp(text)
-    entities = []
-    for ent in doc.ents:
-        if ent.label_ in ENTITY_TYPES:
-            entities.append({"text": ent.text, "label": ent.label_})
-    return entities
 
 
 def parse_published_date(value: str | None) -> datetime | None:
@@ -267,6 +214,25 @@ def deduplicate_articles(articles: list[ArticleDict]) -> list[ArticleDict]:
             seen_titles.append((title, source))
 
     return deduplicated
+
+
+def select_feeds(
+    news_type: str,
+    feeds: dict[str, list[FeedTuple]],
+    custom_feeds: list[FeedTuple] | None = None,
+) -> list[FeedTuple]:
+    """Select configured and custom feeds for the requested news view."""
+    custom_feeds = custom_feeds or []
+    all_feeds = [feed for category_feeds in feeds.values() for feed in category_feeds]
+
+    if news_type == "Crypto news":
+        return [feed for feed in [*all_feeds, *custom_feeds] if feed[2]]
+    if news_type == "Stock news":
+        return [
+            *feeds.get("Stocks", []),
+            *(feed for feed in custom_feeds if not feed[2]),
+        ]
+    return [*all_feeds, *custom_feeds]
 
 
 def extract_entities(text: str) -> list[dict[str, str]]:
@@ -598,7 +564,6 @@ def fetch_reddit_posts(subreddit: str, limit: int = 50) -> tuple[list[ArticleDic
             selftext = post_data.get("selftext", "")
             summary = selftext[:SUMMARY_MAX_LENGTH] + ("..." if len(selftext) > SUMMARY_MAX_LENGTH else "")
             link = f"https://reddit.com{post_data.get('permalink', '')}"
-            score = post_data.get("score", 0)
             created_utc = post_data.get("created_utc", 0)
             pub_date = datetime.fromtimestamp(created_utc, tz=timezone.utc).isoformat()
 

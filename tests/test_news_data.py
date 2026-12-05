@@ -4,11 +4,14 @@ from unittest.mock import Mock, patch
 
 import requests
 
+import news_data
 from news_data import (
     classify_article,
+    extract_entities,
     fetch_feed,
     get_relative_time,
     parse_published_date,
+    select_feeds,
 )
 
 
@@ -39,6 +42,56 @@ class NewsDataTests(unittest.TestCase):
             classify_article("Bitcoin rises", "ETF demand increases", True),
             "Bitcoin & Major Coins",
         )
+
+    def test_select_feeds_includes_every_configured_category_for_all_news(self):
+        configured_feeds = {
+            "Crypto": [("crypto-url", "Crypto", True, "rss")],
+            "Stocks": [("stock-url", "Stocks", False, "rss")],
+            "Economy": [("economy-url", "Economy", False, "rss")],
+            "Social": [("reddit:stocks", "Reddit", False, "reddit")],
+        }
+        custom_feeds = [("custom-url", "Custom", False, "rss")]
+
+        self.assertEqual(
+            select_feeds("All news", configured_feeds, custom_feeds),
+            [
+                *configured_feeds["Crypto"],
+                *configured_feeds["Stocks"],
+                *configured_feeds["Economy"],
+                *configured_feeds["Social"],
+                *custom_feeds,
+            ],
+        )
+
+    def test_select_feeds_filters_custom_feeds_by_crypto_flag(self):
+        configured_feeds = {
+            "Crypto": [("crypto-url", "Crypto", True, "rss")],
+            "Stocks": [("stock-url", "Stocks", False, "rss")],
+            "Social": [("reddit:crypto", "Reddit Crypto", True, "reddit")],
+        }
+        custom_feeds = [
+            ("custom-crypto-url", "Custom Crypto", True, "rss"),
+            ("custom-stock-url", "Custom Stocks", False, "rss"),
+        ]
+
+        self.assertEqual(
+            select_feeds("Crypto news", configured_feeds, custom_feeds),
+            [configured_feeds["Crypto"][0], configured_feeds["Social"][0], custom_feeds[0]],
+        )
+        self.assertEqual(
+            select_feeds("Stock news", configured_feeds, custom_feeds),
+            [configured_feeds["Stocks"][0], custom_feeds[1]],
+        )
+
+    def test_extract_entities_falls_back_without_installing_missing_model(self):
+        with (
+            patch.object(news_data, "_nlp", None),
+            patch("news_data.spacy.load", side_effect=OSError("model not found")) as load_model,
+            self.assertWarnsRegex(RuntimeWarning, "entity extraction is disabled"),
+        ):
+            self.assertEqual(extract_entities("A headline"), [])
+
+        load_model.assert_called_once()
 
     def test_atom_feed_extracts_alternate_link_and_summary(self):
         response = Mock()

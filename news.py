@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import io
+import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,6 +20,7 @@ from news_data import (
     get_relative_time,
     import_feeds_from_opml,
     parse_published_date,
+    select_feeds,
 )
 
 FeedTuple = tuple[str, str, bool, str]  # url, source, is_crypto, feed_type
@@ -303,14 +305,22 @@ with st.sidebar:
             help="Display name for this feed",
         )
         custom_is_crypto = st.checkbox("Crypto feed", help="Enable crypto-specific categorization")
-        if st.button("Add feed", use_container_width=True, disabled=not (custom_url and custom_source)):
-            if custom_url and custom_source:
-                # Add to session state for this session
-                if "custom_feeds" not in st.session_state:
-                    st.session_state.custom_feeds = []
-                st.session_state.custom_feeds.append((custom_url, custom_source, custom_is_crypto, "rss"))
-                st.success(f"Added '{custom_source}' to current session!")
-                st.rerun()
+        if (
+            st.button(
+                "Add feed",
+                use_container_width=True,
+                disabled=not (custom_url and custom_source),
+            )
+            and custom_url
+            and custom_source
+        ):
+            if "custom_feeds" not in st.session_state:
+                st.session_state.custom_feeds = []
+            st.session_state.custom_feeds.append(
+                (custom_url, custom_source, custom_is_crypto, "rss")
+            )
+            st.success(f"Added '{custom_source}' to current session!")
+            st.rerun()
 
 if refresh:
     cached_fetch_feed.clear()  # type: ignore[attr-defined]
@@ -320,24 +330,7 @@ if refresh:
 if "retry_feeds" not in st.session_state:
     st.session_state.retry_feeds = set()
 
-selected_feeds: list[FeedTuple]
-if news_type == "Crypto news":
-    selected_feeds = FEEDS["Crypto"]
-elif news_type == "Stock news":
-    selected_feeds = FEEDS["Stocks"]
-else:
-    selected_feeds = FEEDS["Crypto"] + FEEDS["Stocks"]
-
-# Add custom feeds
-if "custom_feeds" in st.session_state and st.session_state.custom_feeds:
-    custom_crypto = [f for f in st.session_state.custom_feeds if f[2]]
-    custom_stocks = [f for f in st.session_state.custom_feeds if not f[2]]
-    if news_type == "Crypto news":
-        selected_feeds = [f for f in selected_feeds if f[2]] + custom_crypto
-    elif news_type == "Stock news":
-        selected_feeds = [f for f in selected_feeds if not f[2]] + custom_stocks
-    else:
-        selected_feeds = selected_feeds + st.session_state.custom_feeds
+selected_feeds = select_feeds(news_type, FEEDS, st.session_state.get("custom_feeds", []))
 
 articles: list[ArticleDict] = []
 feed_errors: list[str] = []
@@ -363,9 +356,8 @@ with st.spinner("Loading headlines..."):
                 "total_latency": 0.0,
             }
 
-        import time
         start_time = time.time()
-        
+
         # Fetch based on feed type
         if feed_type == "reddit":
             # Extract subreddit from URL (e.g., "reddit:cryptocurrency")
@@ -377,7 +369,7 @@ with st.spinner("Loading headlines..."):
             feed_articles, error = fetch_hackernews_stories(story_type)
         else:
             feed_articles, error = cached_fetch_feed(url, source, is_crypto)
-        
+
         latency_ms = (time.time() - start_time) * 1000
 
         # Update health metrics
