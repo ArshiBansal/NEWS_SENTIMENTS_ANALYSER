@@ -65,6 +65,17 @@ def test_news_app_has_expected_ui_elements():
     assert len(sliders) >= EXPECTED_SLIDERS_MIN  # Articles per category
 
 
+def test_hackernews_feeds_have_distinct_source_filter_options():
+    at = run_app()
+
+    source_filter = next(widget for widget in at.get("multiselect") if widget.label == "Sources")
+    assert {
+        "HackerNews Top",
+        "HackerNews New",
+        "HackerNews Best",
+    }.issubset(set(source_filter.options))
+
+
 if __name__ == "__main__":
     import pytest
 
