@@ -29,7 +29,7 @@ Browse crypto and stock headlines, compare their language, and export the storie
 | Summarize | Article count, average score, overall tone, and sentiment chart |
 | Compare | Finance-aware FinBERT vs VADER labels and compound scores |
 | Explore | TF-IDF + NMF headline topics, historical sentiment trends, and anomaly alerts |
-| Archive | Manually save local DuckDB history with a Parquet snapshot |
+| Archive | Manually save a local DuckDB history with a Parquet snapshot; not durable on hosted ephemeral storage |
 | Export | Download the filtered results as CSV |
 | Recover | Inspect per-feed status; manually refresh cached results |
 | **New: Deduplication** | **Cross-source fuzzy matching (rapidfuzz) removes duplicate stories** |
@@ -37,11 +37,11 @@ Browse crypto and stock headlines, compare their language, and export the storie
 | **New: Shortcuts** | **Keyboard navigation: j/k, / search, o open, r refresh, ? help** |
 | **New: Columns** | **Customize displayed metadata columns via sidebar** |
 | **New: Infinite scroll** | **Load more articles with pagination** |
-| **New: OPML** | **Import/export feed lists as OPML** |
+| **New: OPML** | **Import/export feed lists as OPML; imports are session-only and do not edit `feeds.yaml`** |
 | **New: Feed health** | **Uptime %, latency, error count per feed** |
 | **New: Custom feeds** | **Add arbitrary RSS/Atom URLs via sidebar** |
 | **New: Reddit/HN** | **Reddit subreddit and HackerNews JSON API sources** |
-| **New: Multi-lang** | **Auto-detect language + translate to English** |
+| **New: Multi-lang** | **Detect language locally; translate selected headlines only after opting in** |
 
 ### From question to reading list
 
@@ -97,7 +97,7 @@ flowchart LR
 | Fetch | Public feeds are requested with a timeout. Each feed is limited to 5 MB and up to 40 entries are processed. |
 | Parse | RSS and Atom entries are normalized; HTML in summaries is reduced to readable text. |
 | Validate | Only `http` and `https` article links are retained. |
-| Enrich | Headline sentiment, keyword-based category, **named entities**, and **language detection/translation** are added. |
+| Enrich | Headline sentiment, keyword-based category, **named entities**, and local **language detection** are added. Translation is optional and user-triggered. |
 | Present | Duplicate stories are removed via **fuzzy matching**, then the selected filters and sort order are applied. |
 
 ### A feed fails; the dashboard keeps going
@@ -132,8 +132,11 @@ flowchart TD
 | **Social** | **Reddit r/wallstreetbets** | **JSON API** |
 | **Social** | **HackerNews Top** | **JSON API** |
 | **Social** | **HackerNews New** | **JSON API** |
+| **Social** | **HackerNews Best** | **JSON API** |
 
-Feed results are cached for **15 minutes**. **Refresh feeds now** clears that cache and retries the selected sources. If one provider is unavailable, the dashboard reports its error and can still show stories from other providers.
+All provider results are cached for **15 minutes**. Reddit and HackerNews requests are capped at 20 stories per source; HackerNews needs one API call per story. **Refresh feeds now** clears the cache and retries the selected sources. If one provider is unavailable, the dashboard reports its error and can still show stories from other providers.
+
+OPML imports and custom feeds are kept in the current Streamlit session. They are added to the selected sources for that session and never overwrite the shared `feeds.yaml` file.
 
 > **Operational note:** a successful app deployment does not guarantee every publisher's feed is reachable at all times. Check the **Feed status** panel when a source appears empty.
 
@@ -148,7 +151,7 @@ python -m pip install -r requirements.txt
 streamlit run news.py
 ```
 
-Named entity extraction is disabled if the spaCy `en_core_web_sm` model is unavailable. The app does not download the model automatically.
+Named entity extraction is disabled if the spaCy `en_core_web_sm` model is unavailable. The app and CI do not download the model automatically. Non-English text is detected locally; translation is off by default. When enabled in the sidebar, up to 20 displayed headlines and summaries per run are sent to Google Translate and successful results are cached for 24 hours.
 
 ### Optional analytics
 
@@ -158,7 +161,7 @@ The analytics panel can compare VADER with FinBERT, extract headline topics with
 python -m pip install -r requirements-analytics.txt
 ```
 
-FinBERT uses only model weights already cached locally or a local directory supplied through `FINBERT_MODEL_PATH`; it never downloads weights. The archive is created under `data/news_archive/` only when **Archive latest feed batch** is selected. Streamlit Community Cloud's local filesystem is ephemeral, so it is not a durable archive there.
+FinBERT uses only model weights already cached locally or a local directory supplied through `FINBERT_MODEL_PATH`; it never downloads weights. The archive is created under `data/news_archive/` only when **Archive latest feed batch** is selected. The archive is local to the current machine or deployment and can be lost when that environment is reset; Streamlit Community Cloud storage is ephemeral. It is not a backup or durable history service.
 
 Topic extraction compares the latest 24 hours with the prior 7 days. Alerts use the previous 24 hours as a volume baseline and flag large VADER shifts only when enough historical headlines exist; they describe unusual text patterns, not market movement.
 
@@ -214,9 +217,9 @@ Connect the repository and branch in Streamlit Community Cloud, then select the 
 | [rapidfuzz](https://github.com/maxbachmann/rapidfuzz) | Fuzzy string matching for deduplication |
 | [spaCy](https://spacy.io/) | Named entity recognition (NER) |
 | [langdetect](https://github.com/Mimino666/langdetect) | Language detection |
-| [deep-translator](https://github.com/nidhaloff/deep-translator) | Translation to English |
+| [deep-translator](https://github.com/nidhaloff/deep-translator) | Optional, on-demand translation to English |
 
-GitHub Actions runs unit tests and syntax checks on Python 3.11, 3.12, and 3.13 for pushes and pull requests.
+GitHub Actions runs unit tests and syntax checks on Python 3.11, 3.12, and 3.13 for pushes and pull requests. The checks do not download the optional spaCy language model.
 
 ## Scope, limits, and interpretation
 
@@ -226,10 +229,10 @@ GitHub Actions runs unit tests and syntax checks on Python 3.11, 3.12, and 3.13 
 - **Cached results are not instantaneous.** Articles may be up to 15 minutes old unless manually refreshed.
 - **No trading signals.** The app does not fetch prices, forecast returns, or recommend investments.
 - **Optional analysis needs local setup.** Missing DuckDB/scikit-learn or FinBERT weights disables only the relevant feature and is reported in the dashboard.
-- **Historical archive is local.** Use a persistent disk if archive history must survive redeployments.
+- **Historical archive is local and ephemeral.** It may be lost when the machine or deployment restarts; use external persistence and backups if history must survive.
 - **Deduplication is fuzzy.** Similar headlines across sources are merged; threshold is conservative to avoid false positives.
-- **Entity extraction is English-centric.** spaCy NER runs on English text; non-English articles are translated first.
-- **Translation uses free Google Translate.** Rate limits may apply under heavy load.
+- **Entity extraction is English-centric.** spaCy NER runs on original text and is disabled without the optional `en_core_web_sm` model.
+- **Translation is opt-in.** When enabled, selected non-English headlines and summaries are sent to Google Translate; provider limits and privacy policies apply.
 
 > *“A score is a useful index into the text—not a substitute for reading the story.”*
 
