@@ -201,6 +201,68 @@ class NewsDataTests(unittest.TestCase):
             },
         )
 
+    def test_opml_import_preserves_social_feed_types(self):
+        opml = """<opml version="2.0"><body>
+          <outline text="Social">
+            <outline text="Reddit" xmlUrl="reddit:stocks"/>
+            <outline text="HackerNews" xmlUrl="hackernews:top"/>
+          </outline>
+        </body></opml>"""
+
+        self.assertEqual(
+            import_feeds_from_opml(opml),
+            {
+                "Social": [
+                    ("reddit:stocks", "Reddit", False, "reddit"),
+                    ("hackernews:top", "HackerNews", False, "hackernews"),
+                ]
+            },
+        )
+
+    def test_opml_round_trip_preserves_crypto_flags_in_other_categories(self):
+        feeds = {
+            "Social": [
+                ("reddit:cryptocurrency", "Crypto Reddit", True, "reddit"),
+                ("reddit:stocks", "Stock Reddit", False, "reddit"),
+            ]
+        }
+
+        self.assertEqual(import_feeds_from_opml(export_feeds_to_opml(feeds)), feeds)
+
+    def test_article_translation_is_not_requested_unless_enabled(self):
+        with (
+            patch("news_data.detect_language", return_value="es"),
+            patch("news_data.translate_to_english", return_value="Market news") as translate,
+        ):
+            result = news_data.process_article_text("Noticias del mercado")
+
+        self.assertEqual(result["language"], "es")
+        self.assertFalse(result["was_translated"])
+        translate.assert_not_called()
+
+        with (
+            patch("news_data.detect_language", return_value="es"),
+            patch("news_data.translate_to_english", return_value="Market news") as translate,
+        ):
+            result = news_data.process_article_text("Noticias del mercado", translate=True)
+
+        self.assertEqual(result["translated_text"], "Market news")
+        self.assertTrue(result["was_translated"])
+        translate.assert_called_once_with("Noticias del mercado", "es")
+
+    def test_translation_errors_are_reported(self):
+        with (
+            patch(
+                "news_data.GoogleTranslator",
+                side_effect=RuntimeError("provider unavailable"),
+            ),
+            self.assertRaisesRegex(
+                news_data.TranslationUnavailable,
+                "provider unavailable",
+            ),
+        ):
+            news_data.translate_to_english("Noticias", "es")
+
     def test_reddit_sentiment_uses_headline_not_upvote_ratio(self):
         response = Mock()
         response.json.return_value = {
@@ -228,6 +290,17 @@ class NewsDataTests(unittest.TestCase):
         ]
         self.assertEqual(articles[0]["compound"], expected)
         self.assertEqual(articles[0]["sentiment"], "Negative")
+
+    def test_reddit_request_limit_is_capped(self):
+        response = Mock()
+        response.json.return_value = {"data": {"children": []}}
+
+        with patch("news_data.requests.get", return_value=response) as mock_get:
+            articles, error = fetch_reddit_posts("stocks", limit=1000)
+
+        self.assertEqual(articles, [])
+        self.assertEqual(error, "")
+        self.assertIn("limit=20", mock_get.call_args.args[0])
 
     def test_hackernews_uses_headline_sentiment_and_distinct_sources(self):
         sources = []
@@ -262,6 +335,29 @@ class NewsDataTests(unittest.TestCase):
             sources,
             ["HackerNews Top", "HackerNews New", "HackerNews Best"],
         )
+
+    def test_hackernews_request_limit_is_capped(self):
+        ids_response = Mock()
+        ids_response.json.return_value = list(range(30))
+        story_response = Mock()
+        story_response.status_code = 200
+        story_response.json.return_value = {
+            "title": "Market headline",
+            "url": "https://example.com/story",
+            "score": 1,
+            "by": "reader",
+            "time": 0,
+        }
+
+        with patch(
+            "news_data.requests.get",
+            side_effect=[ids_response, *([story_response] * 20)],
+        ) as mock_get:
+            articles, error = fetch_hackernews_stories("top", limit=1000)
+
+        self.assertEqual(error, "")
+        self.assertEqual(len(articles), 20)
+        self.assertEqual(mock_get.call_count, 21)
 
     def test_extract_entities_falls_back_without_installing_missing_model(self):
         with (

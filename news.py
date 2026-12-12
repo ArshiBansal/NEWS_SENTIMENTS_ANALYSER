@@ -23,6 +23,7 @@ from news_analytics import (
     score_finbert,
 )
 from news_data import (
+    TranslationUnavailable,
     deduplicate_articles,
     export_feeds_to_opml,
     fetch_feed,
@@ -32,6 +33,7 @@ from news_data import (
     import_feeds_from_opml,
     parse_published_date,
     select_feeds,
+    translate_to_english,
 )
 
 FeedTuple = tuple[str, str, bool, str]  # url, source, is_crypto, feed_type
@@ -65,6 +67,8 @@ def load_feeds() -> dict[str, list[FeedTuple]]:
 FEEDS: dict[str, list[FeedTuple]] = load_feeds()
 
 st.set_page_config(page_title="News Pulse", page_icon="📰", layout="wide")
+if "imported_feeds" not in st.session_state:
+    st.session_state.imported_feeds = {}
 st.markdown(
     """
     <style>
@@ -182,6 +186,7 @@ SENTIMENT_POSITIVE_THRESHOLD: float = 0.1
 SENTIMENT_NEGATIVE_THRESHOLD: float = -0.1
 SENTIMENT_MOOD_POSITIVE: float = 0.05
 SENTIMENT_MOOD_NEGATIVE: float = -0.05
+MAX_TRANSLATIONS_PER_RUN: int = 20
 
 
 @st.cache_data(ttl=900)
@@ -189,9 +194,30 @@ def cached_fetch_feed(url: str, source: str, is_crypto: bool) -> tuple[list[Arti
     return fetch_feed(url, source, is_crypto)
 
 
+@st.cache_data(ttl=900)
+def cached_fetch_reddit_posts(subreddit: str) -> tuple[list[ArticleDict], str]:
+    return fetch_reddit_posts(subreddit)
+
+
+@st.cache_data(ttl=900)
+def cached_fetch_hackernews_stories(story_type: str) -> tuple[list[ArticleDict], str]:
+    return fetch_hackernews_stories(story_type)
+
+
 @st.cache_data(show_spinner=False)
 def cached_finbert_scores(texts: tuple[str, ...]) -> list[dict[str, Any]]:
     return score_finbert(texts)
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def cached_translate_to_english(text: str, source_lang: str) -> str:
+    return translate_to_english(text, source_lang)
+
+
+def clear_feed_caches() -> None:
+    cached_fetch_feed.clear()  # type: ignore[attr-defined]
+    cached_fetch_reddit_posts.clear()  # type: ignore[attr-defined]
+    cached_fetch_hackernews_stories.clear()  # type: ignore[attr-defined]
 
 
 def build_csv(articles: list[ArticleDict]) -> bytes:
@@ -232,12 +258,28 @@ with st.sidebar:
         """)
 
     # Column customization
-    all_columns = ["sentiment", "compound", "source", "category", "pubDate", "entities"]
+    all_columns = [
+        "sentiment",
+        "compound",
+        "source",
+        "category",
+        "pubDate",
+        "entities",
+        "language",
+    ]
     st.session_state.selected_columns = st.multiselect(
         "Displayed columns",
         all_columns,
         default=st.session_state.selected_columns,
         help="Choose which metadata columns to show for each article",
+    )
+    translate_non_english = st.checkbox(
+        "Translate non-English headlines and summaries on demand",
+        value=False,
+        help=(
+            "When enabled, up to 20 displayed headlines and summaries per run are sent to "
+            "Google Translate. Successful translations are cached for 24 hours."
+        ),
     )
 
     # Load more / infinite scroll
@@ -251,7 +293,15 @@ with st.sidebar:
     # OPML Import/Export
     with st.expander("📥📤 OPML Import/Export"):
         # Export
-        opml_content = export_feeds_to_opml(FEEDS)
+        export_feeds = {category: list(feed_list) for category, feed_list in FEEDS.items()}
+        for category, feed_list in st.session_state.imported_feeds.items():
+            export_feeds.setdefault(category, []).extend(
+                feed for feed in feed_list if feed not in export_feeds.get(category, [])
+            )
+        for feed in st.session_state.get("custom_feeds", []):
+            category = "Crypto" if feed[2] else "Imported"
+            export_feeds.setdefault(category, []).append(feed)
+        opml_content = export_feeds_to_opml(export_feeds)
         st.download_button(
             "Export feeds as OPML",
             data=opml_content,
@@ -264,29 +314,29 @@ with st.sidebar:
         uploaded_opml = st.file_uploader(
             "Import feeds from OPML",
             type=["opml", "xml"],
-            help="Upload an OPML file to replace current feed configuration",
+            help="Imported feeds are available for this session; feeds.yaml is not changed.",
         )
-        if uploaded_opml:
+        if st.button(
+            "Use this OPML for this session",
+            disabled=uploaded_opml is None,
+            help="Replaces the previous OPML import for this session only.",
+        ):
+            assert uploaded_opml is not None
             try:
-                imported_feeds = import_feeds_from_opml(uploaded_opml.read().decode("utf-8"))
+                imported_feeds = import_feeds_from_opml(
+                    uploaded_opml.getvalue().decode("utf-8-sig")
+                )
                 if imported_feeds:
-                    # Save to feeds.yaml
-                    feeds_path = Path(__file__).parent / "feeds.yaml"
-                    yaml_content: dict[str, Any] = {"feeds": {}}
-                    for cat, feed_list in imported_feeds.items():
-                        yaml_content["feeds"][cat] = [
-                            {"url": url, "source": src, "is_crypto": crypto}
-                            for url, src, crypto, _feed_type in feed_list
-                        ]
-                    with feeds_path.open("w", encoding="utf-8") as f:
-                        yaml.dump(yaml_content, f, default_flow_style=False)
-                    load_feeds.clear()  # type: ignore[attr-defined]
-                    st.success(f"Imported {sum(len(v) for v in imported_feeds.values())} feeds!")
+                    st.session_state.imported_feeds = imported_feeds
+                    st.success(
+                        f"Using {sum(len(v) for v in imported_feeds.values())} imported "
+                        "feed(s) for this session. feeds.yaml was not changed."
+                    )
                     st.rerun()
                 else:
                     st.warning("No valid feeds found in OPML file.")
-            except Exception as e:
-                st.error(f"Failed to import OPML: {e}")
+            except (UnicodeDecodeError, ValueError) as error:
+                st.error(f"Failed to import OPML: {error}")
 
     # Feed Health Dashboard
     with st.expander("📊 Feed Health"):
@@ -339,14 +389,18 @@ with st.sidebar:
             st.rerun()
 
 if refresh:
-    cached_fetch_feed.clear()  # type: ignore[attr-defined]
+    clear_feed_caches()
     st.rerun()
 
 # Track feeds to retry individually
 if "retry_feeds" not in st.session_state:
     st.session_state.retry_feeds = set()
 
-selected_feeds = select_feeds(news_type, FEEDS, st.session_state.get("custom_feeds", []))
+additional_feeds = [
+    *st.session_state.get("custom_feeds", []),
+    *(feed for feed_list in st.session_state.imported_feeds.values() for feed in feed_list),
+]
+selected_feeds = select_feeds(news_type, FEEDS, additional_feeds)
 
 articles: list[ArticleDict] = []
 feed_errors: list[str] = []
@@ -358,7 +412,7 @@ with st.spinner("Loading headlines..."):
         feed_url_map[source] = (url, is_crypto)
         # Check if this feed was requested to retry
         if source in st.session_state.retry_feeds:
-            cached_fetch_feed.clear()  # type: ignore[attr-defined]
+            clear_feed_caches()
             st.session_state.retry_feeds.discard(source)
 
         # Initialize health tracking
@@ -378,11 +432,11 @@ with st.spinner("Loading headlines..."):
         if feed_type == "reddit":
             # Extract subreddit from URL (e.g., "reddit:cryptocurrency")
             subreddit = url.split(":", 1)[1] if ":" in url else url
-            feed_articles, error = fetch_reddit_posts(subreddit)
+            feed_articles, error = cached_fetch_reddit_posts(subreddit)
         elif feed_type == "hackernews":
             # Extract story type from URL (e.g., "hackernews:top")
             story_type = url.split(":", 1)[1] if ":" in url else "top"
-            feed_articles, error = fetch_hackernews_stories(story_type)
+            feed_articles, error = cached_fetch_hackernews_stories(story_type)
         else:
             feed_articles, error = cached_fetch_feed(url, source, is_crypto)
 
@@ -586,7 +640,9 @@ with st.expander("Compare finance-aware FinBERT with VADER"):
 with st.expander("Historical sentiment, topics & alerts"):
     st.caption(
         "Archive snapshots are stored locally in DuckDB with a Parquet export. "
-        "The archive is not a prediction or investment signal."
+        "This local archive can be lost when the machine or deployment restarts; it is not "
+        "backed up or durable on Streamlit Community Cloud. It is not a prediction or "
+        "investment signal."
     )
     if st.button(
         "Archive latest feed batch",
@@ -716,6 +772,7 @@ else:
     for article in filtered_articles:
         grouped[article["category"]].append(article)
 
+    translation_count = 0
     for category, category_articles in grouped.items():
         st.markdown(f"### {category}")
         if len(category_articles) > articles_per_category:
@@ -747,17 +804,30 @@ else:
                     detail_parts.append("Entities: " + ", ".join(entity_strs))
                 if "language" in cols and article.get("language"):
                     lang_display = article["language"]
-                    if article.get("was_translated"):
-                        lang_display += " → EN"
                     detail_parts.append(f"Lang: {lang_display}")
-                    if article.get("was_translated") and article.get("translated_text"):
-                        with st.expander("🌐 Translation"):
-                            st.write(article["translated_text"])
 
                 if detail_parts:
                     st.caption(" · ".join(detail_parts))
+                language = article.get("language", "unknown")
+                if (
+                    translate_non_english
+                    and language not in {"en", "english", "unknown"}
+                    and translation_count < MAX_TRANSLATIONS_PER_RUN
+                ):
+                    translation_count += 1
+                    text = f"{article['title']} {article['summary']}".strip()
+                    try:
+                        translated = cached_translate_to_english(text, language)
+                    except TranslationUnavailable as error:
+                        st.warning(str(error))
+                    else:
+                        if translated != text:
+                            st.caption("English translation")
+                            st.write(translated)
                 if article["link"]:
                     st.link_button("Open original article", article["link"])
+    if translate_non_english and translation_count == MAX_TRANSLATIONS_PER_RUN:
+        st.caption("Translation is limited to 20 displayed headlines per run.")
 
 st.divider()
 st.caption(

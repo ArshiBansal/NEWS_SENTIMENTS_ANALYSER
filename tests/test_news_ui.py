@@ -64,6 +64,13 @@ def test_news_app_has_expected_ui_elements():
     sliders = at.get("slider")
     assert len(sliders) >= EXPECTED_SLIDERS_MIN  # Articles per category
 
+    translation_toggle = next(
+        widget
+        for widget in at.get("checkbox")
+        if widget.label == "Translate non-English headlines and summaries on demand"
+    )
+    assert translation_toggle.value is False
+
 
 def test_hackernews_feeds_have_distinct_source_filter_options():
     at = run_app()

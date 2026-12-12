@@ -32,6 +32,7 @@ MAX_FEED_BYTES: int = 5 * 1024 * 1024
 MAX_RETRIES: int = 3
 BASE_RETRY_DELAY: float = 1.0
 MAX_FEED_REDIRECTS: int = 5
+MAX_SOCIAL_STORIES: int = 20
 
 # Time thresholds (seconds)
 SECONDS_PER_MINUTE: int = 60
@@ -294,16 +295,20 @@ def detect_language(text: str) -> str:
         return "unknown"
 
 
+class TranslationUnavailable(RuntimeError):
+    """Raised when an explicitly requested translation cannot be completed."""
+
+
 def translate_to_english(text: str, source_lang: str | None = None) -> str:
     """Translate text to English.
 
     If source_lang is provided, use it; otherwise auto-detect.
-    Returns original text if translation fails or text is already English.
+    Returns the original text if it is already English.
     """
     if not text or not text.strip():
         return text
 
-    if source_lang == "en" or source_lang == "english":
+    if source_lang in {"en", "english"}:
         return text
 
     try:
@@ -311,12 +316,12 @@ def translate_to_english(text: str, source_lang: str | None = None) -> str:
         if source_lang and source_lang != "auto":
             translator = GoogleTranslator(source=source_lang, target="en")
         return translator.translate(text[:5000])  # type: ignore[no-any-return]  # Limit to 5000 chars
-    except Exception:
-        return text
+    except Exception as error:
+        raise TranslationUnavailable(f"Could not translate text to English: {error}") from error
 
 
-def process_article_text(text: str) -> dict[str, Any]:
-    """Detect language and translate article text to English if needed.
+def process_article_text(text: str, translate: bool = False) -> dict[str, Any]:
+    """Detect language and optionally translate text to English.
 
     Returns dict with 'original_text', 'translated_text', 'language', 'was_translated'.
     """
@@ -329,7 +334,7 @@ def process_article_text(text: str) -> dict[str, Any]:
         }
 
     language = detect_language(text)
-    if language == "en" or language == "english" or language == "unknown":
+    if language in {"en", "english", "unknown"} or not translate:
         return {
             "original_text": text,
             "translated_text": text,
@@ -569,8 +574,7 @@ def export_feeds_to_opml(feeds: dict[str, list[FeedTuple]]) -> str:
             {"text": category, "title": category},
         )
         for feed in feed_list:
-            url = feed[0]
-            source = feed[1]
+            url, source, is_crypto, _feed_type = feed
             ElementTree.SubElement(
                 category_outline,
                 "outline",
@@ -581,6 +585,7 @@ def export_feeds_to_opml(feeds: dict[str, list[FeedTuple]]) -> str:
                     "xmlUrl": url,
                     "htmlUrl": url,
                     "category": category,
+                    "isCrypto": str(is_crypto).lower(),
                 },
             )
     return ElementTree.tostring(root, encoding="unicode", xml_declaration=True)
@@ -604,8 +609,19 @@ def import_feeds_from_opml(opml_content: str) -> dict[str, list[FeedTuple]]:
         if url:
             feed_category = category or "Imported"
             source = outline.get("text") or outline.get("title") or "Unknown"
-            is_crypto = feed_category.lower() == "crypto"
-            feeds.setdefault(feed_category, []).append((url, source, is_crypto, "rss"))
+            is_crypto_value = outline.get("isCrypto")
+            is_crypto = (
+                is_crypto_value.lower() == "true"
+                if is_crypto_value is not None
+                else feed_category.lower() == "crypto"
+            )
+            if url.startswith("reddit:"):
+                feed_type = "reddit"
+            elif url.startswith("hackernews:"):
+                feed_type = "hackernews"
+            else:
+                feed_type = "rss"
+            feeds.setdefault(feed_category, []).append((url, source, is_crypto, feed_type))
             for child in outline.findall("outline"):
                 process_outline(child, feed_category)
             return
@@ -631,8 +647,12 @@ REDDIT_HEADERS: dict[str, str] = {
 }
 
 
-def fetch_reddit_posts(subreddit: str, limit: int = 50) -> tuple[list[ArticleDict], str]:
+def fetch_reddit_posts(
+    subreddit: str,
+    limit: int = MAX_SOCIAL_STORIES,
+) -> tuple[list[ArticleDict], str]:
     """Fetch posts from a Reddit subreddit."""
+    limit = min(max(limit, 1), MAX_SOCIAL_STORIES)
     url = f"https://www.reddit.com/r/{subreddit}/hot.json?limit={limit}"
     try:
         response = requests.get(url, headers=REDDIT_HEADERS, timeout=15)
@@ -688,11 +708,15 @@ def fetch_reddit_posts(subreddit: str, limit: int = 50) -> tuple[list[ArticleDic
 HN_BASE_URL: str = "https://hacker-news.firebaseio.com/v0"
 
 
-def fetch_hackernews_stories(story_type: str = "top", limit: int = 50) -> tuple[list[ArticleDict], str]:
+def fetch_hackernews_stories(
+    story_type: str = "top",
+    limit: int = MAX_SOCIAL_STORIES,
+) -> tuple[list[ArticleDict], str]:
     """Fetch stories from HackerNews API."""
     if story_type not in {"top", "new", "best"}:
         return [], f"HackerNews: unsupported story type '{story_type}'."
 
+    limit = min(max(limit, 1), MAX_SOCIAL_STORIES)
     source = f"HackerNews {story_type.title()}"
     try:
         # Get story IDs
